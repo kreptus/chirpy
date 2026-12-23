@@ -63,21 +63,25 @@ func ValidateJWT(tokenString, tokenSecret string) (uuid.UUID, error) {
 	return id, nil
 }
 
-func GetBearerToken(headers http.Header) (string, error) {
-	auth := headers.Get("Authorization")
-	if auth == "" {
-		return "", fmt.Errorf("authorization header not found")
-	}
+func GetAuthHeader(headers http.Header, key string) (string, error) {
+	auth := strings.TrimSpace(headers.Get("Authorization"))
 	parts := strings.SplitN(auth, " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+	if len(parts) != 2 || !strings.EqualFold(parts[0], key) {
 		return "", fmt.Errorf("malformed authorization header")
 	}
 	token := strings.TrimSpace(parts[1])
 	if token == "" {
-		return "", fmt.Errorf("bearer token empty")
+		return "", fmt.Errorf("%s token empty", key)
 	}
-
 	return token, nil
+}
+
+func GetBearerToken(headers http.Header) (string, error) {
+	return GetAuthHeader(headers, "Bearer")
+}
+
+func GetAPIKey(headers http.Header) (string, error) {
+	return GetAuthHeader(headers, "ApiKey")
 }
 
 func MakeRefreshToken() string {
@@ -85,3 +89,5 @@ func MakeRefreshToken() string {
 	rand.Read(token)
 	return hex.EncodeToString(token)
 }
+
+

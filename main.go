@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sort"
 	"net/http"
 	"log"
 	"sync/atomic"
@@ -22,6 +23,7 @@ type apiConfig struct {
 	database *database.Queries
 	platform string
 	secret string
+	polkaKey string
 }
 
 type User struct {
@@ -32,6 +34,7 @@ type User struct {
 	HashedPassword string `json:"hashed_password"`
 	Token string `json:"token"`
 	RefreshToken string `json:"refresh_token"`
+	IsChirpyRed bool `json:"is_chirpy_red"`
 }
 
 type Chirp struct {
@@ -207,16 +210,33 @@ func (cfg *apiConfig) handlerUser(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: dbUser.CreatedAt,
 		UpdatedAt: dbUser.UpdatedAt,
 		Email: dbUser.Email,
+		IsChirpyRed: dbUser.IsChirpyRed,
 	}
 
 	respondWithJson(w, 201, user)
 }
 
 func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, r *http.Request) {
-	chirpsData, err := cfg.database.GetChirps(r.Context())
+
+	authorIDStr := r.URL.Query().Get("author_id")
+	sortStr := r.URL.Query().Get("sort")
+
+	var chirpsData []database.Chirp
+	var err error
+
+	if authorIDStr != "" {
+		authorID, parseErr := uuid.Parse(authorIDStr)
+		if parseErr != nil {
+			respondWithError(w, 400, "invalid author_id")
+			return
+		}
+		chirpsData, err = cfg.database.GetChirpsByAuthor(r.Context(), authorID)
+	} else {
+		chirpsData, err = cfg.database.GetChirps(r.Context())
+	}
 	if err != nil {
 		log.Printf("Error getting chirps: %v", err)
-		respondWithError(w, 400, "something wrong")
+		respondWithError(w, 500, "something wrong")
 		return
 	}
 	chirps := make([]Chirp, len(chirpsData))
@@ -229,6 +249,12 @@ func (cfg *apiConfig) handlerGetChirps(w http.ResponseWriter, r *http.Request) {
 			UserID: chirp.UserID,
 		}
 	}
+	if sortStr == "desc" {
+		sort.Slice(chirps, func(i, j int) bool {
+			return chirps[i].CreatedAt.After(chirps[j].CreatedAt)
+		})	
+	}
+
 	respondWithJson(w, 200, chirps)
 }
 
@@ -314,6 +340,7 @@ func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
 		Email: user.Email,
 		Token: raw,
 		RefreshToken: refresh_token.Token,
+		IsChirpyRed: user.IsChirpyRed,
 	})
 }
 
@@ -408,6 +435,7 @@ func (cfg *apiConfig) handlerUpdateUser(w http.ResponseWriter, r *http.Request) 
 		UpdatedAt: user.UpdatedAt,
 		Email: user.Email,
 		HashedPassword: user.HashedPassword,
+		IsChirpyRed: user.IsChirpyRed,
 	})
 }
 
@@ -441,13 +469,45 @@ func (cfg *apiConfig) handlerDeleteChirp(w http.ResponseWriter, r *http.Request)
 	respondWithJson(w, 204, struct{}{})
 }
 
+func (cfg *apiConfig) handlerPolkaWebhook(w http.ResponseWriter, r *http.Request) {
+	apiKey, err := auth.GetAPIKey(r.Header) 
+	if err != nil {
+		respondWithError(w, 401, "missing header")
+		return
+	}
+	if apiKey != cfg.polkaKey {
+		respondWithError(w, 401, "api key didnt match")
+		return
+	}
+
+	type request struct {
+		Event string `json:"event"`
+		Data struct{
+			UserID uuid.UUID `json:"user_id"`
+		} `json:"data"`
+	}
+	
+	var req request
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondWithError(w, 400, "couldnt decode request")
+		return
+	}
+	if req.Event != "user.upgraded" {
+		respondWithJson(w, 204, struct{}{})
+		return
+	}
+	if err := cfg.database.UpgradeUser(r.Context(), req.Data.UserID); err != nil {
+		respondWithError(w, 404, "user cant be found")
+		return
+	}
+	respondWithJson(w, 204, struct{}{})
+}
+
 func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Printf("warning: could not load .env")
 	}
 	dbURL := os.Getenv("DB_URL")
-	dbPlatform := os.Getenv("PLATFORM")
-	dbSecret := os.Getenv("JWT_SECRET")
 
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
@@ -462,8 +522,9 @@ func main() {
 
 	apiCfg := &apiConfig{
 		database: dbQueries,
-		platform: dbPlatform,
-		secret: dbSecret,
+		platform: os.Getenv("PLATFORM"),
+		secret: os.Getenv("JWT_SECRET"),
+		polkaKey: os.Getenv("POLKA_KEY"),
 	}
 
 	// to route requests
@@ -488,6 +549,7 @@ func main() {
 	mux.HandleFunc("POST /api/revoke", apiCfg.handlerRevoke)
 	mux.HandleFunc("PUT /api/users", apiCfg.handlerUpdateUser)
 	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.handlerDeleteChirp)
+	mux.HandleFunc("POST /api/polka/webhooks", apiCfg.handlerPolkaWebhook)
 
 	// server configs
 	server := &http.Server{
