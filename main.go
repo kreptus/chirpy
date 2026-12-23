@@ -10,6 +10,7 @@ import (
 	_ "github.com/lib/pq"
 	"os"
 	"github.com/kreptus/chirpy/internal/database"
+	"github.com/kreptus/chirpy/internal/auth"
 	"database/sql"
 	"github.com/joho/godotenv"
 	"time"
@@ -20,6 +21,7 @@ type apiConfig struct {
 	fileserverHits atomic.Int32
 	database *database.Queries
 	platform string
+	secret string
 }
 
 type User struct {
@@ -27,6 +29,9 @@ type User struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	Email string		`json:"email"`
+	HashedPassword string `json:"hashed_password"`
+	Token string `json:"token"`
+	RefreshToken string `json:"refresh_token"`
 }
 
 type Chirp struct {
@@ -89,7 +94,7 @@ func (cfg *apiConfig) handlerReset(w http.ResponseWriter, r *http.Request) {
 func (cfg *apiConfig) handlerChirp(w http.ResponseWriter, r *http.Request) {
 	type parameters struct {
 		Body string `json:"body"`
-		UserID uuid.UUID `json:"user_id"`
+		//UserID uuid.UUID `json:"user_id"`
 	}
 	decoder := json.NewDecoder(r.Body)
 	params := parameters{}
@@ -99,13 +104,26 @@ func (cfg *apiConfig) handlerChirp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(params.Body) > 140 {
-		respondWithError(w, 400, "body too long")
+		respondWithError(w, 401, "body too long")
+		return
+	}
+
+	bearerToken, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		log.Printf("%v", err)
+		respondWithError(w, 400, "something wrong with bearer token")
+		return
+	}
+	validUserID, err := auth.ValidateJWT(bearerToken, cfg.secret)
+	if err != nil {
+		log.Printf("%v",err)
+		respondWithError(w, 401, "not valid JWT")
 		return
 	}
 
 	data, err := cfg.database.CreateChirp(r.Context(), database.CreateChirpParams{
 		Body: params.Body,
-		UserID: params.UserID,
+		UserID: validUserID,
 	})
 	if err != nil {
 		log.Printf("Error creating chirp: %v", err)
@@ -117,7 +135,7 @@ func (cfg *apiConfig) handlerChirp(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: data.CreatedAt,
 		UpdatedAt: data.UpdatedAt,
 		Body: data.Body,
-		UserID: data.UserID,
+		UserID: validUserID,
 	}
 	respondWithJson(w, 201, chirp)
 
@@ -160,6 +178,7 @@ func profaneFilter(msg string) string {
 
 func (cfg *apiConfig) handlerUser(w http.ResponseWriter, r *http.Request) {
 	type parameters struct {
+		Password string `json:"password"`
 		Email string `json:"email"`
 	}
 	decoder := json.NewDecoder(r.Body)
@@ -169,7 +188,16 @@ func (cfg *apiConfig) handlerUser(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, 400, "Something went wrong")
 		return
 	}
-	dbUser, err := cfg.database.CreateUser(r.Context(), params.Email)
+	hashedPwd, err := auth.HashPassword(params.Password)
+	if err != nil {
+		log.Printf("error hashing password: %v", err)
+		respondWithError(w, 400, "something wrong")
+		return
+	}
+	dbUser, err := cfg.database.CreateUser(r.Context(), database.CreateUserParams{
+		Email: params.Email,
+		HashedPassword: hashedPwd,
+	})
 	if err != nil {
 		fmt.Printf("Error creating user")
 		return
@@ -226,12 +254,201 @@ func (cfg *apiConfig) handlerGetChirp(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (cfg *apiConfig) handlerLogin(w http.ResponseWriter, r *http.Request) {
+	type parameters struct {
+		Password string `json:"password"`
+		Email string `json:"email"`
+		ExpiresInSeconds int32 `json:"expires_in_seconds"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	params := parameters{}
+	if err := decoder.Decode(&params); err != nil {
+		log.Printf("error decoding: %v", err)
+		respondWithError(w, 400, "wrong params")
+		return
+	}
+	
+	var expirationTime time.Duration
+	if params.ExpiresInSeconds == 0 || params.ExpiresInSeconds > 60 * 60 {
+		expirationTime = 60 * time.Minute
+	} else {
+		expirationTime = time.Duration(params.ExpiresInSeconds) * time.Second
+	}
+
+	user, err := cfg.database.GetUserByEmail(r.Context(), params.Email)
+	if err != nil {
+		respondWithError(w, 401, "Incorrect email or password")
+		return
+	}
+	match, err := auth.CheckPasswordHash(params.Password, user.HashedPassword)
+	if err != nil || match == false {
+		respondWithError(w, 401, "Incorrect email or password")
+		return
+	}
+	raw, err := auth.MakeJWT(user.ID, cfg.secret, expirationTime) 
+	if err != nil {
+		log.Printf("error making JWT: %v", err)
+		respondWithError(w, 400, "something wrong")
+		return
+	}
+
+	refresh_token, err := cfg.database.CreateRefreshToken(
+		r.Context(), 
+		database.CreateRefreshTokenParams{
+			Token: auth.MakeRefreshToken(),
+			UserID: user.ID,
+			ExpiresAt: time.Now().UTC().Add(60 * 24 * 60 * time.Minute), // 60 days
+		},
+	)
+	if err != nil {
+		log.Printf("error creating refresh token: %v", err)
+		respondWithError(w, 400, "something wrong")
+		return
+	}
+
+	respondWithJson(w, 200, User{
+		ID: user.ID,
+		CreatedAt: user.CreatedAt,
+		UpdatedAt: user.UpdatedAt,
+		Email: user.Email,
+		Token: raw,
+		RefreshToken: refresh_token.Token,
+	})
+}
+
+func (cfg *apiConfig) handlerRefresh(w http.ResponseWriter, r *http.Request) {
+	rawToken, err := auth.GetBearerToken(r.Header)	
+	if err != nil {
+		fmt.Printf("Couldn't get token: %v", err)
+		respondWithError(w, 400, "no token")
+		return
+	}
+	refreshToken, err := cfg.database.GetRefreshToken(r.Context(), rawToken)
+	if err != nil {
+		respondWithError(w, 401, "token expired, revoked or does not exist")
+		return
+	}
+	if refreshToken.RevokedAt.Valid || refreshToken.ExpiresAt.Before(time.Now().UTC()) {
+		respondWithError(w, 401, "token expired or revoked")
+		return
+	}
+	user, err := cfg.database.GetUserFromRefreshToken(r.Context(), refreshToken.Token)
+	if err != nil {
+		respondWithError(w, 400, "user does not exist for given refresh_token")
+		return
+	}
+	access_token, err := auth.MakeJWT(user.ID, cfg.secret, 60 * time.Minute)
+	if err != nil {
+		log.Printf("error making JWT: %v", err)
+		respondWithError(w, 400, "something wrong")
+		return
+	}
+	type response struct {
+		Token string `json:"token"`
+	}
+	respondWithJson(w, 200, response{Token: access_token}) 	
+}
+
+func (cfg *apiConfig) handlerRevoke(w http.ResponseWriter, r *http.Request) {
+	rawToken, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		respondWithError(w, 400, "no token")
+		return
+	}
+	if err := cfg.database.RevokeRefreshToken(r.Context(), rawToken); err != nil {
+		respondWithError(w, 400, "could not find raw token")
+		return
+	}
+	respondWithJson(w, 204, struct{}{})
+}
+
+func (cfg *apiConfig) handlerUpdateUser(w http.ResponseWriter, r *http.Request) {
+	rawToken, err := auth.GetBearerToken(r.Header)
+	if err != nil {
+		respondWithError(w, 401, "token malformed or missing")
+		return
+	}
+	user_id, err := auth.ValidateJWT(rawToken, cfg.secret)	
+	if err != nil {
+		respondWithError(w, 401, "token malformed or missing")
+		return
+	}
+	type request struct {
+		Email string `json:"email"`
+		Password string `json:"password"`
+	}
+
+	decoder := json.NewDecoder(r.Body)
+	params := request{}
+	if err := decoder.Decode(&params); err != nil {
+		respondWithError(w, 400, "error decoding")
+		return
+	}
+	hashedPwd, err := auth.HashPassword(params.Password)
+	if err != nil {
+		respondWithError(w, 400, "hash failed")
+		return
+	}
+	user, err := cfg.database.UpdateUser(
+		r.Context(),
+		database.UpdateUserParams{
+			HashedPassword: hashedPwd,
+			Email: params.Email,
+			ID: user_id,
+		},
+	)
+	if err != nil {
+		respondWithError(w, 400, "failed to update")
+		return
+	}
+	respondWithJson(w, 200, User{
+		ID: user.ID,
+		CreatedAt: user.CreatedAt,
+		UpdatedAt: user.UpdatedAt,
+		Email: user.Email,
+		HashedPassword: user.HashedPassword,
+	})
+}
+
+func (cfg *apiConfig) handlerDeleteChirp(w http.ResponseWriter, r *http.Request) {
+	data := r.PathValue("chirpID")
+	chirpId, err := uuid.Parse(data)
+	if err != nil {
+		respondWithError(w, 400, "invalid id")
+		return
+	}
+	rawToken, err := auth.GetBearerToken(r.Header) 
+	if err != nil {
+		respondWithError(w, 401, "invalid header for bearer token")
+		return
+	}
+	userId, err := auth.ValidateJWT(rawToken, cfg.secret)
+	if err != nil {
+		respondWithError(w, 403, "authentication failed")
+		return
+	}
+	chirp, err := cfg.database.GetChirp(r.Context(), chirpId)
+	if err != nil {
+		respondWithError(w, 404, "chirp not found")
+		return
+	}
+	if chirp.UserID != userId {
+		respondWithError(w, 403, "not owner of chirp")
+		return
+	}
+	_ = cfg.database.DeleteChirp(r.Context(), chirpId)
+	respondWithJson(w, 204, struct{}{})
+}
+
 func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Printf("warning: could not load .env")
 	}
 	dbURL := os.Getenv("DB_URL")
 	dbPlatform := os.Getenv("PLATFORM")
+	dbSecret := os.Getenv("JWT_SECRET")
+
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
 		log.Fatalf("error opening database: %v", err)
@@ -246,6 +463,7 @@ func main() {
 	apiCfg := &apiConfig{
 		database: dbQueries,
 		platform: dbPlatform,
+		secret: dbSecret,
 	}
 
 	// to route requests
@@ -265,6 +483,11 @@ func main() {
 	mux.HandleFunc("POST /api/users", apiCfg.handlerUser)
 	mux.HandleFunc("GET /api/chirps", apiCfg.handlerGetChirps)
 	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.handlerGetChirp)
+	mux.HandleFunc("POST /api/login", apiCfg.handlerLogin)
+	mux.HandleFunc("POST /api/refresh", apiCfg.handlerRefresh)
+	mux.HandleFunc("POST /api/revoke", apiCfg.handlerRevoke)
+	mux.HandleFunc("PUT /api/users", apiCfg.handlerUpdateUser)
+	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.handlerDeleteChirp)
 
 	// server configs
 	server := &http.Server{
